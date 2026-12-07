@@ -47,7 +47,7 @@ UNATTENDED (Windows Task Scheduler): every log() line also goes to
 data/fibo_live/scheduler.log (src/fibo_live/scheduler_support.py) since a
 scheduled run has no terminal. main() is wrapped so an unhandled exception
 -- dead network on the bhavcopy fetch, anything -- is caught, logged with
-its traceback, and swallowed: the process always exits 0. Idempotent
+its traceback, and reported with a nonzero process exit code. Idempotent
 against an accidental double-fire targeting the same next trading day
 (checks for an existing watchlist_run event first) on top of the
 staleness guard below and load_bhavcopy_to_duckdb's own existing-row skip.
@@ -58,7 +58,7 @@ git_sync.py), best-effort, never blocking the job on a failed push
 DEAD-MAN'S SWITCH (added 2026-11-15, OPERATIONS.md, PROJECT_CONTEXT.md
 Section 7 findings #4/#15): fibo_live/heartbeat.py pings healthchecks.io
 as the LAST statement of a fully successful run (normal compute path or
-the recognized idempotent-skip path) -- never from run_unattended, never
+the recognized idempotent-skip path) -- never from the wrapper, never
 at the start. This is what catches the one failure mode nothing else in
 this file can: Task Scheduler never launching python.exe at all.
 """
@@ -66,6 +66,7 @@ import argparse
 import datetime as dt
 import sys
 import time
+import traceback
 import uuid
 from pathlib import Path
 
@@ -93,7 +94,7 @@ from fibo_live.eventlog import append_event, read_events
 from fibo_live.git_sync import pull_before_appending, sync_events_log_to_git
 from fibo_live.heartbeat import ping_evening_heartbeat
 from fibo_live.notify import already_notified, record_notification, send_email
-from fibo_live.scheduler_support import make_logger, run_unattended
+from fibo_live.scheduler_support import make_logger
 from fibo_live.watchlist import build_watchlist
 
 from options_depth.writer import snapshot_health
@@ -130,7 +131,7 @@ def _open_warehouse_with_retry(path, log):
     dates since nothing audits which process held the file then.
 
     On exhaustion, calls sys.exit(1) -- deliberately a SystemExit, not a
-    raised Exception, so it is NOT caught by run_unattended's `except
+    raised Exception, so it is NOT caught by the wrapper's `except
     Exception` and actually terminates the process non-zero. This is the
     one case in this script where that matters: Task Scheduler's own run
     history (`Get-ScheduledTaskInfo`'s LastTaskResult) becomes a second,
@@ -365,7 +366,7 @@ def main() -> None:
     # among it -- could fail silently from Task Scheduler's point of
     # view. Once this line exists, "exit 1, zero log lines" is
     # structurally impossible: any later failure has at least this one
-    # line to be found next to, and run_unattended's own exception
+    # line to be found next to, and the wrapper's own exception
     # logging has already proven the log file itself opens cleanly.
     log("=== FIBO EVENING JOB -- starting ===")
 
@@ -380,7 +381,7 @@ def main() -> None:
     # FIRST thing this job does besides the log line above, before any
     # append_event call -- see fibo_live/git_sync.py's
     # pull_before_appending docstring. Raises (abort, logged loudly via
-    # run_unattended) rather than proceeding against a possibly-stale
+    # the wrapper) rather than proceeding against a possibly-stale
     # local events.jsonl.
     pull_before_appending(log)
 
@@ -618,7 +619,7 @@ def main() -> None:
     # LAST statement of a fully successful run, deliberately -- see
     # fibo_live/heartbeat.py's module docstring and OPERATIONS.md's
     # "Evening job dead-man's switch" section. Never called from
-    # run_unattended() or at the top of main(): a git-sync failure, a
+    # the wrapper or at the top of main(): a pre-run git pull failure, a
     # DuckDB lock, a stale-data refusal, or any unhandled exception above
     # this line all mean the process never reaches here, so the
     # healthchecks.io check goes overdue and alerts -- including the one
@@ -628,11 +629,18 @@ def main() -> None:
     ping_evening_heartbeat(log)
 
 
-if __name__ == "__main__":
-    run_unattended("FIBO EVENING JOB", main, log)
-    # Runs after run_unattended returns -- which it always does, success,
-    # idempotent skip, stale-data refusal, or a swallowed crash -- so
-    # whatever this run appended (even a partial run cut short by an
-    # exception) still gets backed up off this one laptop. Never raises;
-    # see fibo_live/git_sync.py and OPERATIONS.md.
+def run_scheduled() -> int:
+    exit_code = 0
+    try:
+        main()
+    except Exception:
+        log("=== FIBO EVENING JOB: UNHANDLED EXCEPTION -- run aborted ===")
+        log(traceback.format_exc())
+        exit_code = 1
+    # Preserve the existing sync of any events appended before a crash.
     sync_events_log_to_git(EVENTS_LOG, log, job_label="Fibo evening events")
+    return exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(run_scheduled())

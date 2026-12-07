@@ -235,7 +235,7 @@ def load_bhavcopy_to_duckdb(
     df = parse_bhavcopy_zip(zip_path, used_source, trade_date, series_include=series_include)
     existing = con.execute(
         "SELECT COUNT(*) FROM prices_eod WHERE trade_date = ? AND source = ?", [trade_date, used_source]
-    ).fetchone()[0]
+    ).fetchall()[0][0]
     if existing:
         _log_fetch(con, source, trade_date, "ok", 0)
         return 0
