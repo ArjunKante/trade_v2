@@ -221,13 +221,10 @@ ignored directory does not work; every ancestor directory has to be
 un-ignored and re-ignored in turn. Nothing else under `data/` is affected;
 confirmed with `git status` after staging only this one path.
 
-**Kept current automatically, from BOTH jobs, not just the evening one**:
-`scripts/fibo_evening.py` AND `scripts/fibo_morning.py` each call
-`fibo_live.git_sync.sync_events_log_to_git` once at the very end of their
-own run (after `run_unattended`, so it fires whether that run produced new
-events, skipped idempotently, refused early, or crashed with an unhandled
-exception -- whatever got appended before any of those outcomes still
-gets backed up).
+**Both jobs publish the event log.** The morning runner makes a best-effort
+push after its run. The evening job validates and reconciles pending appends
+before screening, then publishes its new events after processing. If evening
+processing fails, the next sync can preserve valid pending events.
 
 Syncing only from the evening job would defeat the whole timestamp
 argument above for anything the MORNING job writes -- setup, trigger, and
@@ -2662,3 +2659,18 @@ no worktree at all). This is a `git worktree`/junction interaction
 hazard, not a `data_layer.exclusion_list` defect -- that module's own
 design (never falling back to recomputation, verifying by content hash)
 is exactly what caught this quickly once it happened.
+
+## Manual Fibo evening email recovery
+
+Synchronize and verify the target watchlist and check for an existing digest
+receipt before a manual send. After SMTP accepts the digest and the notification
+receipt is appended, run from the repository root:
+
+```powershell
+$env:PYTHONPATH = "src"
+python -B -c "from fibo_live.git_sync import sync_evening_events; sync_evening_events(print)"
+```
+
+Confirm the receipt event ID is on GitHub and the working tree is clean. If
+publication fails after SMTP acceptance, keep the local receipt and retry Git
+synchronization. Do not resend the digest to repair a Git failure.

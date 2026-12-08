@@ -14,17 +14,21 @@ evidence that it was logged before the outcome existed -- see
 OPERATIONS.md for the full reasoning and the .gitignore exception this
 depends on.
 
-NEVER BLOCKS THE JOB: every git subprocess failure (no network, no
+MORNING PUBLICATION IS BEST-EFFORT: every git subprocess failure (no network, no
 upstream configured, nothing changed, a hook rejecting the commit, git
 itself missing) is caught, logged, and swallowed -- the same
 run_unattended discipline scheduler_support.py already applies to
 everything else in these scripts. A failed push here must never be
 mistaken for a failed paper-trading run; it just means the laptop is
 carrying one more unpushed commit until the next one succeeds.
+
+Evening synchronization validates pending appends and both sides of a merge.
+It raises on unsafe repository state or exhausted retries.
 """
 from __future__ import annotations
 
 import datetime as dt
+import json
 import subprocess
 import sys
 import time
@@ -207,3 +211,124 @@ def sync_events_log_to_git(path: Path, log, job_label: str = "Fibo evening event
         log("  git sync: pushed.")
     except Exception as e:
         log(f"  git sync: unexpected error, skipping ({type(e).__name__}: {e})")
+
+
+_EVENING_EVENTS = "data/fibo_live/v1/events.jsonl"
+_EVENING_ATTEMPTS = 3
+
+
+def _checked_git(*args: str) -> str:
+    result = subprocess.run(
+        ["git", *args], cwd=ROOT, capture_output=True, encoding="utf-8",
+        timeout=60,
+    )
+    if result.returncode:
+        raise GitPullError(
+            f"git {args[0]} failed ({result.returncode}): "
+            f"{(result.stdout + result.stderr).strip()}"
+        )
+    return result.stdout
+
+
+def _event_records(content: str, *, pending: bool = False) -> dict[str, str]:
+    records = {}
+    for number, line in enumerate(content.splitlines(), 1):
+        try:
+            event = json.loads(line)
+            event_id = event["event_id"]
+            timestamp = dt.datetime.fromisoformat(event["ts"])
+            kind = event["kind"]
+            if (not isinstance(event_id, str) or not event_id or event_id in records
+                    or not isinstance(kind, str) or not kind):
+                raise ValueError("missing metadata or duplicate event ID")
+            if pending and timestamp.utcoffset() is None:
+                raise ValueError("new event timestamp needs a timezone")
+            if kind == "notification":
+                dt.date.fromisoformat(event["trade_date"])
+                if not isinstance(event["notif_type"], str) or not event["notif_type"]:
+                    raise ValueError("missing notification type")
+        except (ValueError, TypeError, KeyError) as exc:
+            raise GitPullError(f"Invalid Fibo event at line {number}: {exc}") from exc
+        records[event_id] = line
+    if content and not content.endswith("\n"):
+        raise GitPullError("Fibo event log has an incomplete final line")
+    return records
+
+
+def _events_at(ref: str) -> str:
+    return _checked_git("show", f"{ref}:{_EVENING_EVENTS}")
+
+
+def _commit_evening_events(log) -> None:
+    status = _checked_git("status", "--porcelain", "--untracked-files=all").splitlines()
+    if not status:
+        return
+    if status != [f" M {_EVENING_EVENTS}"]:
+        raise GitPullError("Unexpected working-tree or staged changes; Fibo sync stopped")
+    before = _events_at("HEAD")
+    after = (ROOT / _EVENING_EVENTS).read_text(encoding="utf-8")
+    if not after.startswith(before):
+        raise GitPullError("Pending Fibo changes modify or remove historical records")
+    _event_records(after)
+    _event_records(after[len(before):], pending=True)
+    message = f"Fibo evening events -- synced {dt.date.today().isoformat()}"
+    _checked_git("commit", "--only", "-m", message, "--", _EVENING_EVENTS)
+    if _events_at("HEAD") != after:
+        raise GitPullError("Fibo event log changed during commit; publication stopped")
+    log(f"  git sync: committed validated Fibo append ({message!r}).")
+
+
+def sync_evening_events(log) -> None:
+    """Validate, reconcile and publish only Fibo evening event changes."""
+    if (_checked_git("branch", "--show-current").strip() != "main"
+            or _checked_git("rev-parse", "--symbolic-full-name", "@{upstream}").strip()
+            != "refs/remotes/origin/main"):
+        raise GitPullError("Fibo evening sync requires main tracking origin/main")
+
+    for attempt in range(_EVENING_ATTEMPTS):
+        try:
+            _checked_git("fetch", "origin", "refs/heads/main:refs/remotes/origin/main")
+            _commit_evening_events(log)
+            local = _checked_git("rev-parse", "HEAD").strip()
+            remote = _checked_git("rev-parse", "refs/remotes/origin/main").strip()
+            if local == remote:
+                return
+            base = _checked_git("merge-base", local, remote).strip()
+            local_paths = _checked_git("log", "--format=", "--name-only", f"{remote}..{local}")
+            if set(local_paths.split()) - {_EVENING_EVENTS}:
+                raise GitPullError("Unpublished local commits touch files outside the Fibo event log")
+
+            common = _event_records(_events_at(base))
+            local_events = _event_records(_events_at(local))
+            remote_events = _event_records(_events_at(remote))
+            if not (common.items() <= local_events.items() and common.items() <= remote_events.items()
+                    and all(local_events[key] == remote_events[key]
+                            for key in local_events.keys() & remote_events.keys())):
+                raise GitPullError("Fibo history was removed, modified or has conflicting event IDs")
+
+            # Preview the merge without touching the index or working copy.
+            if base != remote:
+                tree = _checked_git("merge-tree", "--write-tree", local, remote).strip()
+                if _event_records(_events_at(tree)) != local_events | remote_events:
+                    raise GitPullError("Fibo merge preview would lose or duplicate events")
+                _checked_git("merge", "--no-edit", remote)
+                if _event_records(_events_at("HEAD")) != local_events | remote_events:
+                    raise GitPullError("Fibo merge result differs from the validated history")
+            if _checked_git("status", "--porcelain", "--untracked-files=all"):
+                raise GitPullError("Working tree changed during Fibo sync; publication stopped")
+            if _checked_git("rev-parse", "HEAD").strip() != remote:
+                _checked_git("push", "origin", "HEAD:refs/heads/main")
+                log("  git sync: published validated Fibo history.")
+            return
+        except (GitPullError, subprocess.TimeoutExpired) as exc:
+            transient = isinstance(exc, subprocess.TimeoutExpired) or any(
+                marker in str(exc).lower() for marker in (
+                    "index.lock", "non-fast-forward", "fetch first", "could not resolve host",
+                    "could not connect", "failed to connect", "connection reset", "timed out",
+                )
+            )
+            if not transient or attempt == _EVENING_ATTEMPTS - 1:
+                raise
+            delay = GIT_PULL_RETRY_BASE_SECONDS * (2 ** attempt)
+            log(f"  git sync: {exc}; retrying in {delay}s.")
+            time.sleep(delay)

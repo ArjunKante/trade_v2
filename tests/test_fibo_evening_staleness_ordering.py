@@ -76,6 +76,7 @@ def isolated_evening_job(tmp_path, monkeypatch):
 
     monkeypatch.setattr(fibo_evening, "WAREHOUSE_DB", warehouse_path)
     monkeypatch.setattr(fibo_evening, "RAW_PRICES_DIR", tmp_path / "raw")
+    monkeypatch.setattr(fibo_evening, "pull_before_appending", lambda log: None)
 
     fetched_dates = []
 
@@ -171,6 +172,7 @@ def test_still_refuses_when_no_fetch_can_cure_the_gap(tmp_path, monkeypatch):
 
     monkeypatch.setattr(fibo_evening, "WAREHOUSE_DB", warehouse_path)
     monkeypatch.setattr(fibo_evening, "RAW_PRICES_DIR", tmp_path / "raw")
+    monkeypatch.setattr(fibo_evening, "pull_before_appending", lambda log: None)
     # Nothing is ever found -- simulates a genuine multi-day feed outage,
     # not a single missed evening with real data waiting to be fetched.
     monkeypatch.setattr(fibo_evening, "load_bhavcopy_to_duckdb", lambda con, trade_date, raw_dir, series_include=None: 0)

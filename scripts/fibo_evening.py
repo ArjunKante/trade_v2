@@ -89,9 +89,9 @@ from data_layer.prices_nse import load_bhavcopy_to_duckdb
 from data_layer.staleness import assert_data_current, latest_trade_date, StaleDataError
 
 from fibo_live.clock import detect_run_mode
-from fibo_live.config import EVENTS_LOG, RAW_INDEX_DIR, RAW_PRICES_DIR, TOP_N, WAREHOUSE_DB
+from fibo_live.config import RAW_INDEX_DIR, RAW_PRICES_DIR, TOP_N, WAREHOUSE_DB
 from fibo_live.eventlog import append_event, read_events
-from fibo_live.git_sync import pull_before_appending, sync_events_log_to_git
+from fibo_live.git_sync import sync_evening_events
 from fibo_live.heartbeat import ping_evening_heartbeat
 from fibo_live.notify import already_notified, record_notification, send_email
 from fibo_live.scheduler_support import make_logger
@@ -101,6 +101,10 @@ from options_depth.writer import snapshot_health
 from spread_monitor.market_hours import IST
 
 SERIES_INCLUDE = ["EQ", "BE", "BZ"]  # same set config.yaml's nse_bhavcopy.series_include uses
+
+
+def pull_before_appending(log):
+    sync_evening_events(log)
 MAX_LOOKBACK_DAYS = 10  # bound for the backward walk only when the warehouse has no prior data at all (see main())
 
 # DuckDB lock retry (BUGS.md, OPERATIONS.md's "warehouse.duckdb lock conflict"
@@ -630,16 +634,14 @@ def main() -> None:
 
 
 def run_scheduled() -> int:
-    exit_code = 0
     try:
         main()
+        sync_evening_events(log)
     except Exception:
         log("=== FIBO EVENING JOB: UNHANDLED EXCEPTION -- run aborted ===")
         log(traceback.format_exc())
-        exit_code = 1
-    # Preserve the existing sync of any events appended before a crash.
-    sync_events_log_to_git(EVENTS_LOG, log, job_label="Fibo evening events")
-    return exit_code
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
